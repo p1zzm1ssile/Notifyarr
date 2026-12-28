@@ -105,9 +105,13 @@ LAN, Docker and Tailscale ranges are trusted by default. Add your own:
 
 Other bot commands: `/untrust`, `/trusted`, `/status`, `/hardware`.
 
+Trusting an IP only stops IP alerts about it. It never lets that IP open the web GUI, which has its own list (`[gui] allowed`, LAN and Tailscale ranges by default).
+
+**Who can use the bot:** commands and **Trust** buttons are only obeyed from the configured chat *and* from allowed people. If the Telegram chat ID is your private chat with the bot, that's you and nothing needs setting. If it's a group, list everyone allowed in `[telegram] allowed_users` (get your id from @userinfobot); until you do, commands are ignored and you get one warning per person who tries.
+
 ### The web GUI
 
-On by default (set `GUI_ENABLED=false` to turn it off). You create its password on first start. Pages: **Status**, **Notifications** (Telegram, email, CrowdSec key, password), **Alerts** (the last 500), **On / off** (a switch for every check and log rule), **Settings** (the full `config.toml`, checked before saving, with the old version kept as `config.toml.bak`), **Trusted IPs**, **Hardware** and **About**. Saving restarts Notifyarr to apply the change. The header has a **Light / Dark / Auto** switch (Auto follows your device).
+On by default (set `GUI_ENABLED=false` to turn it off). You create its password on first start. Only devices in `[gui] allowed` can reach it. Pages: **Status**, **Notifications** (Telegram, email, CrowdSec key, password), **Alerts** (the last 500), **On / off** (a switch for every check and log rule), **Settings** (the full `config.toml`, checked before saving, with the old version kept as `config.toml.bak`), **Trusted IPs**, **Hardware** and **About**. Saving restarts Notifyarr to apply the change. The header has a **Light / Dark / Auto** switch (Auto follows your device).
 
 ![On / off page in dark mode](docs/gui-switches-dark.png)
 
@@ -129,7 +133,15 @@ Everything is read-only, and no privileged mode is needed.
 | UPS | apcupsd NIS (port 3551) or NUT (3493) | Power and battery health |
 | CrowdSec | Local API with a bouncer key | Bans, faulty bans, geoblocks |
 
-Want to limit what the Docker socket can do? Put a socket proxy (for example `tecnativa/docker-socket-proxy` with `CONTAINERS=1 IMAGES=1 EVENTS=1 INFO=1 SYSTEM=1 VOLUMES=1`) in front of it and set `DOCKER_HOST=tcp://socket-proxy:2375`.
+### Recommended: a read-only Docker socket proxy
+
+Mounting `/var/run/docker.sock` with `:ro` only stops the socket *file* being changed. Anything that can talk to the socket can still start, stop and create containers, which is the same as root on your server. Notifyarr only ever reads from Docker, so you can put a proxy in front of the socket that allows read requests and nothing else:
+
+1. Run a socket proxy such as `tecnativa/docker-socket-proxy` with `CONTAINERS=1 IMAGES=1 EVENTS=1 INFO=1 SYSTEM=1 VOLUMES=1` (everything else, including all `POST` requests, stays blocked). The commented-out `socket-proxy` service in `docker-compose.yml` is set up this way.
+2. Put the proxy and Notifyarr on the same custom Docker network, and **don't publish the proxy's port**. Even read-only, it shows every container's settings, including their environment variables.
+3. Set `DOCKER_HOST=tcp://socket-proxy:2375` on Notifyarr and remove its `docker.sock` mount.
+
+On Unraid: create a network once (`docker network create notifyarr-net`), install the proxy, set both containers' **Network Type** to `notifyarr-net`, leave the proxy with no port mappings, then fill in **Docker API via proxy** and delete the **Docker socket** path in Notifyarr's template. The GUI's Status page shows which way Notifyarr is talking to Docker.
 
 ### Optional extras
 
@@ -149,9 +161,10 @@ Want to limit what the Docker socket can do? Put a socket proxy (for example `te
 - Before anything is sent or stored, alert text is scrubbed of passwords, API keys, tokens, `user:pass@` in URLs, `Authorization` / `X-Api-Key` / Plex and Emby tokens, JWTs, private keys and long hex keys (the format the *arr apps use). Add your own patterns in `[privacy] extra_patterns`.
 - Set `[privacy] include_log_lines = false` to send only *what* matched, with no log text at all.
 - Notifyarr reads container details from Docker (which includes their environment variables) but never stores or sends them.
-- Files it writes, all in `/config`: `config.toml`, `settings.json`, `trusted_ips.txt`, `seen_ips.json` (untrusted IPs already reported), `state.json` (last seen time, reminders, disk counters).
-- Telegram commands are accepted only from your own chat ID.
-- The GUI: LAN-only, no proxies, password login with lock-out after 5 failures, HttpOnly SameSite cookies, CSRF tokens, strict Content-Security-Policy, and a security alert on every failed login.
+- Files it writes, all in `/config`: `config.toml`, `settings.json`, `trusted_ips.txt`, `seen_ips.json` (untrusted IPs already reported), `state.json` (last seen time, reminders, disk counters) and `pending.json` (alerts that couldn't be sent yet and the quiet-hours digest, already scrubbed, readable only by the container). Files are saved by writing a temporary copy and swapping it in, so a crash or power cut can't leave them half-written.
+- If Telegram or email can't be reached, alerts are kept and retried every couple of minutes, including after a restart, and arrive marked "Delayed".
+- Telegram commands and buttons are accepted only from your own chat and from allowed user ids (see above).
+- The GUI: only answers `[gui] allowed` ranges (separate from trusted IPs), no proxies, password login with lock-out after 5 failures, HttpOnly SameSite cookies, CSRF tokens, strict Content-Security-Policy, and a security alert on every failed login.
 
 ## About the dev
 

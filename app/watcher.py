@@ -48,6 +48,31 @@ CAT_ICON = {
 }
 
 
+# =========================================================================== safe file writes
+def atomic_write(path, text, mode=None):
+    """Write a file so it is either the old version or the new one, never half-written: write a
+    temporary file next to it, flush it to disk, then swap it in with one rename."""
+    d = os.path.dirname(path) or "."
+    tmp = os.path.join(d, f".{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        elif os.path.exists(path):
+            os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def atomic_write_json(path, obj, mode=None):
+    atomic_write(path, json.dumps(obj), mode)
+
+
 # =========================================================================== config
 def env(name, default=""):
     return os.environ.get(name, default).strip()
@@ -124,6 +149,25 @@ def load_config():
 RAW = {}
 CFG = {}
 
+# Default for every on/off switch. The GUI's On / Off page reads this too, so the page always shows
+# what the watcher will actually do when config.toml doesn't mention a switch.
+SWITCH_DEFAULTS = {
+    ("events", "enabled"): True, ("logs", "enabled"): True, ("resources", "enabled"): False,
+    ("updates", "enabled"): False, ("host", "syslog"): False, ("host", "unraid_notifications"): False,
+    ("unraid_tasks", "enabled"): False, ("disk_health", "enabled"): False, ("storage", "enabled"): False,
+    ("ups", "enabled"): False, ("hardware", "enabled"): False, ("cleanup", "enabled"): False,
+    ("reboot", "enabled"): True, ("backups", "enabled"): False, ("internet", "enabled"): True,
+    ("wireguard", "enabled"): False, ("crowdsec", "enabled"): False, ("certs", "enabled"): False,
+    ("quiet_hours", "enabled"): False, ("heartbeat", "enabled"): True, ("telegram", "commands"): True,
+    ("privacy", "redact_secrets"): True, ("privacy", "include_log_lines"): True,
+}
+
+
+def switch(section, key, table=None):
+    """Value of an on/off switch, falling back to SWITCH_DEFAULTS."""
+    t = RAW.get(section, {}) if table is None else table
+    return bool(t.get(key, SWITCH_DEFAULTS[(section, key)]))
+
 
 def setup_config():
     global RAW
@@ -141,7 +185,7 @@ def setup_config():
     c["exclude"] = set(cont.get("exclude", []))
 
     ev = g.get("events", {})
-    c["events_enabled"] = bool(ev.get("enabled", True))
+    c["events_enabled"] = switch("events", "enabled", ev)
     c["ev"] = {
         "crash": ev.get("crash", "critical"),
         "oom": ev.get("oom", "critical"),
@@ -154,7 +198,7 @@ def setup_config():
     c["restart_loop_window"] = int(ev.get("restart_loop_window_minutes", 10)) * 60
 
     lg = g.get("logs", {})
-    c["watch_logs"] = bool(lg.get("enabled", True))
+    c["watch_logs"] = switch("logs", "enabled", lg)
     c["batch_seconds"] = float(lg.get("batch_seconds", 10))
     c["max_lines"] = int(lg.get("max_lines", 10))
 
@@ -177,7 +221,7 @@ def setup_config():
 
     q = g.get("quiet_hours", {})
     c["quiet"] = {
-        "enabled": bool(q.get("enabled", False)),
+        "enabled": switch("quiet_hours", "enabled", q),
         "start": parse_hm(q.get("start", "23:00")),
         "end": parse_hm(q.get("end", "07:00")),
         "days": [d.lower()[:3] for d in q.get("days", [])],
@@ -186,9 +230,9 @@ def setup_config():
     }
 
     h = g.get("host", {})
-    c["syslog"] = h.get("syslog_path", "") if h.get("syslog", False) else ""
+    c["syslog"] = h.get("syslog_path", "") if switch("host", "syslog", h) else ""
     c["syslog_name"] = h.get("name", "unraid")
-    c["unraid_notify"] = h.get("notifications_path", "") if h.get("unraid_notifications", False) else ""
+    c["unraid_notify"] = h.get("notifications_path", "") if switch("host", "unraid_notifications", h) else ""
     c["unraid_map"] = {
         "alert": h.get("unraid_alert", "critical"),
         "warning": h.get("unraid_warning", "warning"),
@@ -197,7 +241,7 @@ def setup_config():
 
     cs = g.get("crowdsec", {})
     c["cs"] = {
-        "enabled": bool(cs.get("enabled", False)),
+        "enabled": switch("crowdsec", "enabled", cs),
         "url": cs.get("url", "http://crowdsec:8080").rstrip("/"),
         "key": setting("CROWDSEC_BOUNCER_KEY"),
         "poll": int(cs.get("poll_seconds", 30)),
@@ -215,14 +259,26 @@ def setup_config():
     c["seen_file"] = ips.get("seen_file", "/config/seen_ips.json")
     TRUST.load()
 
-    c["tg_commands"] = bool(g.get("telegram", {}).get("commands", True))
+    gu = g.get("gui", {})
+    # Who may open the GUI. Deliberately separate from the trusted-IP list above: trusting an IP
+    # (e.g. with /trust from Telegram) silences IP alerts but never lets it reach the GUI.
+    c["gui_allowed"] = [n for n in (TrustStore._net(x) for x in gu.get("allowed", DEFAULT_TRUSTED)) if n]
+
+    tgc = g.get("telegram", {})
+    c["tg_commands"] = switch("telegram", "commands")
+    c["tg_users"] = set()
+    for u in tgc.get("allowed_users", []):
+        try:
+            c["tg_users"].add(int(u))
+        except (TypeError, ValueError):
+            log.warning("ignoring invalid Telegram user id %r", u)
     pv = g.get("privacy", {})
-    c["redact"] = bool(pv.get("redact_secrets", True))
-    c["include_log_lines"] = bool(pv.get("include_log_lines", True))
+    c["redact"] = switch("privacy", "redact_secrets", pv)
+    c["include_log_lines"] = switch("privacy", "include_log_lines", pv)
     c["redact_extra"] = [(re.compile(x), "***") for x in pv.get("extra_patterns", [])]
     sm = g.get("disk_health", {})
     c["smart"] = {
-        "enabled": bool(sm.get("enabled", False)),
+        "enabled": switch("disk_health", "enabled", sm),
         "path": sm.get("smart_path", "/host/emhttp/smart"),
         "every": int(sm.get("check_hours", 6)) * 3600,
         "life_warn": float(sm.get("ssd_life_warn_percent", 20)),
@@ -232,7 +288,7 @@ def setup_config():
 
     dk = g.get("storage", g.get("disks", {}))
     c["disks"] = {
-        "enabled": bool(dk.get("enabled", False)),
+        "enabled": switch("storage", "enabled", dk),
         "paths": dict(dk.get("paths", {})),
         "array": dk.get("array", ""),
         "auto_pools": bool(dk.get("auto_pools", False)),
@@ -247,7 +303,7 @@ def setup_config():
     }
     ups = g.get("ups", {})
     c["ups"] = {
-        "enabled": bool(ups.get("enabled", False)),
+        "enabled": switch("ups", "enabled", ups),
         "kind": ups.get("type", "apcupsd").lower(),
         "host": ups.get("host", "172.17.0.1"),
         "port": int(ups.get("port", 3551 if ups.get("type", "apcupsd").lower() == "apcupsd" else 3493)),
@@ -261,11 +317,11 @@ def setup_config():
         "min_runtime": float(ups.get("min_runtime_minutes", 5)),
     }
     bk = g.get("backups", {})
-    c["backups"] = {"enabled": bool(bk.get("enabled", False)), "checks": list(bk.get("checks", [])),
+    c["backups"] = {"enabled": switch("backups", "enabled", bk), "checks": list(bk.get("checks", [])),
                     "every": int(bk.get("check_hours", 1)) * 3600, "severity": bk.get("severity", "warning")}
     hw = g.get("hardware", {})
     c["hw"] = {
-        "enabled": bool(hw.get("enabled", False)),
+        "enabled": switch("hardware", "enabled", hw),
         "every": int(hw.get("check_hours", 24)) * 3600,
         "bios_age_years": float(hw.get("bios_age_years", 2)),
         "cmos_check": bool(hw.get("cmos_check", True)),
@@ -277,14 +333,14 @@ def setup_config():
     }
     up = g.get("updates", {})
     c["updates"] = {
-        "enabled": bool(up.get("enabled", False)),
+        "enabled": switch("updates", "enabled", up),
         "every": int(up.get("check_hours", 24)) * 3600,
         "severity": up.get("severity", "info"),
         "skip": set(up.get("exclude", [])),
     }
     ce = g.get("certs", {})
     c["certs"] = {
-        "enabled": bool(ce.get("enabled", False)),
+        "enabled": switch("certs", "enabled", ce),
         "hosts": list(ce.get("hosts", [])),
         "warn": int(ce.get("warn_days", 14)),
         "crit": int(ce.get("critical_days", 3)),
@@ -292,7 +348,7 @@ def setup_config():
     }
     tk = g.get("unraid_tasks", {})
     c["tasks"] = {
-        "enabled": bool(tk.get("enabled", False)),
+        "enabled": switch("unraid_tasks", "enabled", tk),
         "emhttp": tk.get("emhttp_path", "/host/emhttp"),
         "mover_pid": tk.get("mover_pid", "/host/run/mover.pid"),
         "max_hours": {"parity_check": float(tk.get("parity_check_max_hours", 24)),
@@ -309,7 +365,7 @@ def setup_config():
     }
     wg = g.get("wireguard", {})
     c["wg"] = {
-        "enabled": bool(wg.get("enabled", False)),
+        "enabled": switch("wireguard", "enabled", wg),
         "ping": list(wg.get("ping", [])),
         "handshake": bool(wg.get("check_handshakes", False)),
         "peers": dict(wg.get("peers", {})),
@@ -319,7 +375,7 @@ def setup_config():
     }
     rs = g.get("resources", {})
     c["res"] = {
-        "enabled": bool(rs.get("enabled", False)),
+        "enabled": switch("resources", "enabled", rs),
         "every": int(rs.get("check_seconds", 60)),
         "size_every": int(rs.get("disk_size_check_minutes", 30)) * 60,
         "for_minutes": float(rs.get("for_minutes", 5)),
@@ -329,7 +385,7 @@ def setup_config():
     }
     c["state_file"] = g.get("state_file", "/config/state.json")
     rb = g.get("reboot", {})
-    c["reboot"] = {"enabled": bool(rb.get("enabled", True)), "clean": rb.get("clean_severity", "info"),
+    c["reboot"] = {"enabled": switch("reboot", "enabled", rb), "clean": rb.get("clean_severity", "info"),
                    "unclean": rb.get("unclean_severity", "critical")}
     c["state_file"] = rb.get("state_file", c["state_file"])
     nt = g.get("internet", {})
@@ -337,14 +393,14 @@ def setup_config():
     for t in nt.get("targets", ["1.1.1.1:443", "8.8.8.8:53", "9.9.9.9:443"]):
         h, _, prt = t.rpartition(":")
         tg.append((h, int(prt)))
-    c["net"] = {"enabled": bool(nt.get("enabled", True)), "targets": tg,
+    c["net"] = {"enabled": switch("internet", "enabled", nt), "targets": tg,
                 "every": int(nt.get("check_seconds", 60)), "fail_count": int(nt.get("fail_count", 3)),
                 "severity": nt.get("severity", "warning")}
     c["http_checks"] = list(g.get("http_checks", []))
     c["http_every"] = int(g.get("http_check_minutes", 5)) * 60
     cu = g.get("cleanup", {})
     c["cleanup"] = {
-        "enabled": bool(cu.get("enabled", False)),
+        "enabled": switch("cleanup", "enabled", cu),
         "every": int(cu.get("check_hours", 24)) * 3600,
         "severity": cu.get("severity", "info"),
         "min_mb": float(cu.get("unused_images_min_mb", 500)),
@@ -358,7 +414,7 @@ def setup_config():
         "size_budget": float(cu.get("size_seconds_per_folder", 20)),
     }
     hb = g.get("heartbeat", {})
-    c["heartbeat"] = {"enabled": bool(hb.get("enabled", True)), "time": parse_hm(hb.get("time", "09:00"))}
+    c["heartbeat"] = {"enabled": switch("heartbeat", "enabled", hb), "time": parse_hm(hb.get("time", "09:00"))}
 
     c["docker_socket"] = env("DOCKER_SOCKET", "/var/run/docker.sock")
     c["docker_host"] = env("DOCKER_HOST", "")
@@ -464,9 +520,17 @@ class TrustStore:
         n = self._net(entry)
         if not n:
             return None
+        note = re.sub(r"[\r\n#]", " ", note or "added").strip()[:80]
         with self.lock:
-            with open(CFG["trusted_file"], "a") as f:
-                f.write(f"{n}  # {note or 'added'} {datetime.now():%Y-%m-%d %H:%M}\n")
+            path = CFG["trusted_file"]
+            try:
+                with open(path) as f:
+                    old = f.read()
+            except FileNotFoundError:
+                old = ""
+            if old and not old.endswith("\n"):
+                old += "\n"
+            atomic_write(path, old + f"{n}  # {note} {datetime.now():%Y-%m-%d %H:%M}\n")
             self.mtime = None
             self._load_file()
             self.seen.pop(str(n.network_address), None)
@@ -481,8 +545,7 @@ class TrustStore:
             with open(path) as f:
                 lines = f.readlines()
             keep = [l for l in lines if self._net((l.split("#", 1)[0].split() or [""])[0]) != n]
-            with open(path, "w") as f:
-                f.writelines(keep)
+            atomic_write(path, "".join(keep))
             self.mtime = None
             self._load_file()
             return len(keep) != len(lines)
@@ -502,14 +565,24 @@ class TrustStore:
                 self.seen[ip] = {"first": datetime.now().isoformat(timespec="seconds"), "count": 1}
                 new = True
             try:
-                with open(CFG["seen_file"], "w") as f:
-                    json.dump(self.seen, f)
-            except OSError:
-                pass
+                atomic_write_json(CFG["seen_file"], self.seen)
+            except OSError as e:
+                log.debug("could not save %s: %s", CFG["seen_file"], e)
             return new
 
 
 TRUST = TrustStore()
+
+
+def gui_ip_allowed(ip):
+    """True if ip is inside [gui] allowed (LAN ranges by default)."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return any(a.version == n.version and a in n for n in CFG["gui_allowed"])
 
 
 def extract_ips(line):
@@ -655,6 +728,7 @@ def send_email(subject, body, severity, buttons=None):
 
 
 _send_lock = threading.Lock()
+CHANNELS = {"telegram": send_telegram, "email": send_email}
 
 
 STATS = defaultdict(int)
@@ -678,26 +752,75 @@ def deliver(subject, body, severity, buttons=None):
                     log.warning("%s send failed (attempt %d): %s", name, attempt + 1, e)
                     time.sleep(2 * (attempt + 1))
             else:
-                with _outbox_lock:  # keep it and resend when the internet is back
-                    if len(_outbox) < 200:
-                        _outbox.append((name, fn, subject, body, severity,
+                with _outbox_lock:  # keep it (on disk too) and resend later
+                    keep = len(_outbox) < 200
+                    if keep:
+                        _outbox.append((name, subject, body, severity,
                                         datetime.now().strftime("%Y-%m-%d %H:%M")))
+                if keep:
+                    save_pending()
 
 
 _outbox = []
 _outbox_lock = threading.Lock()
 
 
+def pending_path():
+    return os.path.join(os.path.dirname(CFG["state_file"]) or ".", "pending.json")
+
+
+def save_pending():
+    """Persist unsent alerts and the quiet-hours digest so a restart doesn't lose them.
+    Everything in here has already been through redact(). Readable by the owner only."""
+    with _outbox_lock, _held_lock:
+        data = {"outbox": [list(x) for x in _outbox], "held": [list(x) for x in _held]}
+    try:
+        atomic_write_json(pending_path(), data, mode=0o600)
+    except OSError as e:
+        log.warning("could not save pending alerts: %s", e)
+
+
+def load_pending():
+    try:
+        with open(pending_path()) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        log.warning("pending alerts file unreadable: %s", e)
+        return
+    with _outbox_lock:
+        _outbox.extend(tuple(x) for x in data.get("outbox", [])
+                       if len(x) == 5 and x[0] in CHANNELS)
+    with _held_lock:
+        _held.extend(tuple(x) for x in data.get("held", []) if len(x) == 3)
+    if _outbox or _held:
+        log.info("restored %d unsent alert(s) and %d held for the quiet-hours digest", len(_outbox), len(_held))
+
+
 def flush_outbox():
     with _outbox_lock:
         items, _outbox[:] = _outbox[:], []
-    for name, fn, subject, body, severity, when in items:
+    if not items:
+        return
+    failed = []
+    for name, subject, body, severity, when in items:
         try:
-            fn(subject, f"(Delayed: originally raised {when})\n\n{body}", severity)
+            CHANNELS[name](subject, f"(Delayed: originally raised {when})\n\n{body}", severity)
         except Exception as e:  # noqa: BLE001
             log.warning("%s resend failed: %s", name, e)
-            with _outbox_lock:
-                _outbox.append((name, fn, subject, body, severity, when))
+            failed.append((name, subject, body, severity, when))
+    with _outbox_lock:
+        _outbox[:0] = failed
+    save_pending()
+
+
+def outbox_loop():
+    """Retry unsent alerts every few minutes, whether or not the internet check is switched on."""
+    while True:
+        time.sleep(120)
+        if _outbox:
+            flush_outbox()
 
 
 # =========================================================================== quiet hours / rate limiting
@@ -771,7 +894,8 @@ def alert(key, category, severity, subject, body, buttons=None, remind=None):
         log.info("quiet hours, holding: %s", subject)
         if CFG["quiet"]["digest"]:
             with _held_lock:
-                _held.append((datetime.now().strftime("%H:%M"), severity, subject))
+                _held.append((datetime.now().strftime("%H:%M"), severity, redact(subject)))
+            save_pending()
         return
     threading.Thread(target=deliver, args=(subject, body, severity, buttons), daemon=True).start()
 
@@ -785,6 +909,7 @@ def digest_loop():
             with _held_lock:
                 items, _held[:] = _held[:], []
             if items:
+                save_pending()  # outside the lock: save_pending takes it too
                 lines = [f"{t}  {sev:<8} {subj}" for t, sev, subj in items[:80]]
                 if len(items) > 80:
                     lines.append(f"… and {len(items) - 80} more")
@@ -1040,17 +1165,31 @@ def handle_event(ev):
 
 def watch_events():
     filters = urllib.parse.quote(json.dumps({"type": ["container"]}))
+    last_ns = 0                      # time of the newest event handled
+    recent = deque(maxlen=200)       # events handled at or near last_ns, to skip replays
     while True:
         try:
-            conn, resp = docker_stream(f"/events?filters={filters}")
-            log.info("connected to Docker event stream")
+            path = f"/events?filters={filters}"
+            if last_ns:
+                # Ask Docker to replay anything that happened while we were disconnected.
+                # `since` is inclusive, so events we already handled are skipped below.
+                path += f"&since={last_ns // 1_000_000_000}.{last_ns % 1_000_000_000:09d}"
+            conn, resp = docker_stream(path)
+            log.info("connected to Docker event stream%s", " (catching up on missed events)" if last_ns else "")
             while True:
                 line = resp.readline()
                 if not line:
                     break
                 if line.strip():
                     try:
-                        handle_event(json.loads(line))
+                        ev = json.loads(line)
+                        ns = int(ev.get("timeNano") or int(ev.get("time", 0)) * 1_000_000_000)
+                        key = (ns, (ev.get("Actor") or {}).get("ID") or ev.get("id"), ev.get("Action"))
+                        if ns < last_ns or key in recent:
+                            continue
+                        recent.append(key)
+                        last_ns = max(last_ns, ns)
+                        handle_event(ev)
                     except Exception:  # noqa: BLE001
                         log.exception("error handling event")
             conn.close()
@@ -1242,9 +1381,41 @@ def tg_command(text):
     return HELP
 
 
+def tg_sender_allowed(user):
+    """Commands and buttons are obeyed only from allowed people, not just from the right chat.
+    [telegram] allowed_users lists them. If it is empty and the chat is a private chat (positive id),
+    the chat's owner is allowed; in a group or channel nobody is until allowed_users is set."""
+    uid = (user or {}).get("id")
+    if uid is None or (user or {}).get("is_bot"):
+        return False
+    if CFG["tg_users"]:
+        return int(uid) in CFG["tg_users"]
+    try:
+        chat = int(CFG["tg_chat"])
+    except ValueError:
+        return False
+    return chat > 0 and int(uid) == chat
+
+
+_tg_refused = set()
+
+
+def tg_refuse(user, what):
+    uid = (user or {}).get("id")
+    log.warning("ignored Telegram %s from user %s (not in [telegram] allowed_users)", what, uid)
+    if uid not in _tg_refused:
+        _tg_refused.add(uid)
+        alert(("tg-refused", uid), "security", "warning", "Telegram command refused",
+              f"Someone in your Notifyarr chat (Telegram user id {uid}) tried to use a {what}, but isn't "
+              "allowed to. If that was you, add your user id to allowed_users under [telegram] in config.toml.")
+
+
 def telegram_bot_loop():
     offset = None
     chat = str(CFG["tg_chat"])
+    if not CFG["tg_users"] and not chat.lstrip().startswith(tuple("123456789")):
+        log.warning("Telegram chat is a group or channel and [telegram] allowed_users is empty: "
+                    "commands and Trust buttons will be ignored until you list who may use them")
     while True:
         try:
             data = {"timeout": 50, "allowed_updates": json.dumps(["message", "callback_query"])}
@@ -1256,6 +1427,13 @@ def telegram_bot_loop():
                 if "callback_query" in u:
                     cq = u["callback_query"]
                     if str(cq.get("message", {}).get("chat", {}).get("id")) != chat:
+                        continue
+                    if not tg_sender_allowed(cq.get("from")):
+                        tg_refuse(cq.get("from"), "button")
+                        try:
+                            tg_api("answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Not allowed."})
+                        except Exception:  # noqa: BLE001
+                            pass
                         continue
                     d = cq.get("data", "")
                     reply = tg_command("/trust " + d[6:] + " via button") if d.startswith("trust:") else "?"
@@ -1269,6 +1447,9 @@ def telegram_bot_loop():
                 if str(msg.get("chat", {}).get("id")) != chat:
                     continue  # only obey the configured chat
                 if (msg.get("text") or "").startswith("/"):
+                    if not tg_sender_allowed(msg.get("from")):
+                        tg_refuse(msg.get("from"), "command")
+                        continue
                     tg_reply(tg_command(msg["text"]))
         except Exception as e:  # noqa: BLE001
             log.warning("telegram polling failed: %s", e)
@@ -1805,22 +1986,30 @@ def host_uptime():
         return None
 
 
+_state_lock = threading.RLock()
+
+
 def load_state():
-    try:
-        with open(CFG["state_file"]) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    with _state_lock:
+        try:
+            with open(CFG["state_file"]) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            log.warning("state file unreadable (%s), starting with empty state", e)
+            return {}
 
 
 def save_state(**kw):
-    st = load_state()
-    st.update(kw)
-    try:
-        with open(CFG["state_file"], "w") as f:
-            json.dump(st, f)
-    except OSError as e:
-        log.debug("state save failed: %s", e)
+    """Merge kw into state.json. Locked (several threads call this) and written atomically."""
+    with _state_lock:
+        st = load_state()
+        st.update(kw)
+        try:
+            atomic_write_json(CFG["state_file"], st)
+        except OSError as e:
+            log.warning("state save failed: %s", e)
 
 
 def check_reboot():
@@ -2502,6 +2691,12 @@ def main():
                                 ("email", CFG["smtp_host"] and CFG["email_to"])) if ok]
     if not channels:
         log.warning("No notification channel configured; alerts will only be logged.")
+    if CFG["docker_host"]:
+        log.info("Docker API via %s (use a read-only socket proxy here)", CFG["docker_host"])
+    else:
+        log.warning("Docker API via the mounted socket %s. Even mounted :ro, the socket gives full control "
+                    "of Docker; a read-only socket proxy (DOCKER_HOST) is safer. See the README.",
+                    CFG["docker_socket"])
     log.info("starting; channels=%s quiet_hours=%s", ",".join(channels) or "none",
              CFG["quiet"]["enabled"])
 
@@ -2528,6 +2723,7 @@ def main():
 
     if CFG["reboot"]["enabled"]:
         check_reboot()
+    load_pending()
 
     def on_term(*_):
         save_state(clean_stop=True, heartbeat=time.time())
@@ -2561,6 +2757,7 @@ def main():
             if label:
                 extras.append(label)
     threading.Thread(target=digest_loop, daemon=True).start()
+    threading.Thread(target=outbox_loop, daemon=True).start()
 
     try:
         import gui

@@ -1,13 +1,13 @@
 """Notifyarr web GUI: status, recent alerts, on/off switches, settings editor, trusted IPs.
 
 Security model
-  * Off unless GUI_PASSWORD is set.
-  * Only answers clients whose IP is in the trusted list (LAN ranges by default), and refuses
+  * On by default (GUI_ENABLED=false turns it off); the password is created on first start.
+  * Only answers clients whose IP is in [gui] allowed (LAN ranges by default), and refuses
     requests that came through a reverse proxy (X-Forwarded-For / Forwarded headers). It is
     meant for your LAN only: do not port-forward it or put it behind a public proxy.
   * Login with a session cookie (HttpOnly, SameSite=Strict), CSRF token on every form,
     lock-out after repeated failures, and a security alert for failed logins.
-  * Secrets (.env) are never shown or written by the GUI; only "set / not set".
+  * Secrets (tokens, passwords, keys) are never shown back by the GUI; only "set / not set".
 """
 import hashlib
 import hmac
@@ -287,10 +287,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ip = self.client_address[0]
         if ip.startswith("::ffff:"):
             ip = ip[7:]
-        if not W.TRUST.match(ip):
+        if not W.gui_ip_allowed(ip):
             W.alert(("gui-untrusted", ip), "security", "warning", f"GUI access attempt from {ip}",
-                    f"Someone at {ip} (not in your trusted list) tried to open the Notifyarr GUI. "
-                    "Check that the port is not forwarded to the internet.")
+                    f"Someone at {ip} (outside the GUI's allowed ranges) tried to open the Notifyarr GUI. "
+                    "Check that the port is not forwarded to the internet. The ranges are set by "
+                    "allowed under [gui] in config.toml; trusted IPs do not open the GUI.")
             self.plain(403, "Forbidden")
             return False
         return True
@@ -559,6 +560,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          f'<p class="mut">Report only. Notifyarr never deletes anything.</p>{"".join(parts)}</div>')
         else:
             leftovers = ""
+        if W.CFG["docker_host"]:
+            docker_html = (f'<p>Through <b>{esc(W.CFG["docker_host"])}</b>.</p><p class="mut">Make sure that is a '
+                           f'read-only socket proxy that is not published on your LAN.</p>')
+        else:
+            docker_html = ('<p><b>Docker socket mounted directly.</b></p><p class="mut">Mounting it read-only does '
+                           'not limit what the API can do. A read-only socket proxy is safer; see the README.</p>')
         body = (f'<div class="msg banner">Keep this page on your LAN. Never port-forward it or publish it through a '
                 f'reverse proxy.</div>'
                 f'<div class="grid"><div class="card"><h2>{"✅ All OK" if ok else "📋 Needs attention"}</h2>'
@@ -567,6 +574,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 f'<p class="mut">Quiet hours are {"on now" if W.in_quiet_hours() else "off now"}.</p>'
                 f'<form method="post" action="/test"><input type="hidden" name="csrf" value="{csrf}">'
                 f'<button>Send a test alert</button></form></div>'
+                f'<div class="card"><h2>Docker access</h2>{docker_html}</div>'
                 f'<div class="card"><h2>UPS</h2>{ups_html}</div></div>'
                 f'<div class="card"><h2>Disks</h2>{disks_html}</div>'
                 f'{leftovers}'
@@ -588,9 +596,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for group, items in TOGGLES:
             out.append(f'<div class="card"><h2>{esc(group)}</h2>')
             for sec, key, label in items:
-                default = key in ("syslog", "unraid_notifications", "commands", "redact_secrets", "include_log_lines") \
-                    or sec in ("events", "logs", "reboot", "internet", "heartbeat")
-                on = get_toggle(raw, sec, key, default)
+                on = get_toggle(raw, sec, key, W.SWITCH_DEFAULTS[(sec, key)])
                 out.append(f'<label class="row"><span>{esc(label)}</span><span class="sw"><input type="checkbox" '
                            f'name="{sec}.{key}" {"checked" if on else ""}><span></span></span></label>')
             out.append("</div>")
@@ -666,7 +672,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        f'name="csrf" value="{csrf}"><input type="hidden" name="ip" value="{esc(n)}">'
                        f'<button class="sec">Remove</button></form></td></tr>' for n in dyn)
         return "Trusted IPs", (
-            f'<div class="card"><h2>Add a trusted IP or range</h2><form method="post" action="/ips/add" class="grid">'
+            f'<div class="card"><h2>Add a trusted IP or range</h2><p class="mut">Trusted addresses don\'t raise '
+            f'"unrecognised IP" alerts. Trusting one does not let it open this GUI; that list is '
+            f'<code>allowed</code> under <code>[gui]</code> in Settings.</p><form method="post" action="/ips/add" class="grid">'
             f'<input type="hidden" name="csrf" value="{csrf}"><input type="text" name="ip" placeholder="203.0.113.45 or 198.51.100.0/24" required>'
             f'<input type="text" name="note" placeholder="Note (optional), e.g. work"><button>Add</button></form></div>'
             f'<div class="grid"><div class="card"><h2>Added here or from Telegram</h2><table>{rows or "<tr><td class=mut>None.</td></tr>"}</table></div>'

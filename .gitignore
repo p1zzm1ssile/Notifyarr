@@ -2,6 +2,7 @@
 __pycache__/
 config/state.json
 config/seen_ips.json
+config/pending.json
 config/*.bak
 config/*.tmp
 config/settings.json
