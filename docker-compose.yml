@@ -17,12 +17,13 @@ services:
     env_file: .env
     environment:
       - CONFIG_FILE=/config/config.toml
+      # - DOCKER_HOST=tcp://socket-proxy:2375      # recommended, see socket-proxy below
     ports:
       - "8484:8484"                                 # web GUI (LAN only). Remove to disable it.
     volumes:
       - ./app:/app:ro
       - ./config:/config
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # :ro does NOT make the API read-only; see socket-proxy below
       - /etc/localtime:/etc/localtime:ro            # quiet hours use host time
       # ---- Unraid host (remove these if you're not on Unraid)
       - /var/log:/host/log:ro                       # syslog + /var/log free space
@@ -46,9 +47,26 @@ services:
     # devices: ["/dev/ipmi0:/dev/ipmi0"]
     # command: ["sh", "-c", "apk add --no-cache -q ipmitool && exec python -u /app/watcher.py"]
 
+    # ---- Recommended: talk to Docker through the read-only socket-proxy below instead of the socket.
+    # Uncomment the proxy service, DOCKER_HOST above and this line, then remove the docker.sock volume.
+    # networks: [default, docker-ro]
+
     # ---- Optional: reach CrowdSec by container name
     # networks: [proxynet]
 
+  # ---- Read-only Docker API for Notifyarr. No `ports:` on purpose: never publish it, because even
+  # read-only it shows every container's settings, including their environment variables.
+  # socket-proxy:
+  #   image: tecnativa/docker-socket-proxy
+  #   container_name: notifyarr-socket-proxy
+  #   restart: unless-stopped
+  #   environment: [CONTAINERS=1, IMAGES=1, EVENTS=1, INFO=1, SYSTEM=1, VOLUMES=1]   # POST stays 0
+  #   volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+  #   networks: [docker-ro]
+  #   security_opt: ["no-new-privileges:true"]
+
 # networks:
+#   docker-ro:
+#     internal: true          # the proxy network has no internet access
 #   proxynet:
 #     external: true
