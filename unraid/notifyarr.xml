@@ -14,7 +14,8 @@
   <ExtraParams>--security-opt no-new-privileges:true --memory=192m --label notifyarr.enable=false</ExtraParams>
   <Config Name="Web GUI port (LAN only)" Target="8484" Default="8484" Mode="tcp" Description="Never port-forward this." Type="Port" Display="always" Required="false" Mask="false">8484</Config>
   <Config Name="Config" Target="/config" Default="/mnt/user/appdata/notifyarr" Mode="rw" Description="config.toml, trusted_ips.txt, state" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/notifyarr</Config>
-  <Config Name="Docker socket (read-only)" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="" Type="Path" Display="advanced" Required="true" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="Docker socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Read-only mount does not limit the Docker API. Safer: use a socket proxy (Docker API via proxy) and delete this path." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="Docker API via proxy" Target="DOCKER_HOST" Default="" Mode="" Description="e.g. tcp://socket-proxy:2375. Read-only socket proxy on a custom network, port not published. Empty = use the socket." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Host time" Target="/etc/localtime" Default="/etc/localtime" Mode="ro" Description="" Type="Path" Display="advanced" Required="false" Mask="false">/etc/localtime</Config>
   <Config Name="Unraid logs" Target="/host/log" Default="/var/log" Mode="ro" Description="syslog and /var/log space" Type="Path" Display="advanced" Required="false" Mask="false">/var/log</Config>
   <Config Name="Unraid notifications" Target="/host/notifications" Default="/tmp/notifications" Mode="ro" Description="" Type="Path" Display="advanced" Required="false" Mask="false">/tmp/notifications</Config>

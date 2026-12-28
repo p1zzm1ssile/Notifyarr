@@ -1,4 +1,4 @@
-FROM python:3.13-alpine
+FROM python:3.14-alpine
 # Pure standard-library Python: no pip packages. tzdata for TZ=..., the rest is optional tooling.
 RUN apk add --no-cache tzdata
 WORKDIR /app

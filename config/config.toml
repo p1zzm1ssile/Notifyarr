@@ -45,6 +45,7 @@ digest = true                # send a summary of what was held back when quiet h
 # Addresses here never trigger "unrecognised IP" alerts, and a CrowdSec ban on one of them
 # is reported as a faulty ban. You can also add entries from Telegram with /trust 1.2.3.4
 # (saved to trusted_ips.txt next to this file, one IP or CIDR range per line).
+# Trusting an IP does NOT let it open the web GUI; that is set separately under [gui] below.
 [ips]
 trusted = [
   "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",   # LAN + Docker
@@ -55,8 +56,22 @@ trusted = [
 trusted_file = "/config/trusted_ips.txt"
 seen_file = "/config/seen_ips.json"
 
+# ----------------------------------------------------------------------------- web GUI
+# Only devices inside these ranges can open the GUI (it also needs GUI_PASSWORD).
+# Keep this to your LAN and VPN. Don't add public addresses.
+[gui]
+allowed = [
+  "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",   # LAN + Docker
+  "100.64.0.0/10",                                                    # Tailscale
+  "::1/128", "fc00::/7", "fe80::/10",
+]
+
 [telegram]
 commands = true              # /trust /untrust /trusted /status, and "Trust" buttons on alerts
+# Telegram user ids allowed to use commands and buttons. Leave empty if TELEGRAM_CHAT_ID is your
+# own private chat with the bot (then only you can). For a group, list each person's id here,
+# otherwise commands are ignored. Find your id by messaging @userinfobot.
+allowed_users = []           # e.g. [123456789]
 
 # ----------------------------------------------------------------------------- Unraid host
 [host]
